@@ -51,7 +51,7 @@ func peakRSS() int64 {
 }
 
 func main() {
-	var in struct{ X []float32 }
+	var in map[string][]float32
 	if err := json.NewDecoder(os.Stdin).Decode(&in); err != nil {
 		panic(err)
 	}
@@ -60,11 +60,11 @@ func main() {
 	setup := time.Since(t0).Seconds()
 
 	t0 = time.Now()
-	ct := Kernel__encrypt__arg0(ev, param, enc, encryptor, in.X)
+ENCRYPT_INPUTS
 	tEnc := time.Since(t0).Seconds()
 
 	t0 = time.Now()
-	out := Kernel(ev, param, enc, ct)
+	out := Kernel(ev, param, enc, KERNEL_INPUTS)
 	tEval := time.Since(t0).Seconds()
 
 	t0 = time.Now()
@@ -105,8 +105,15 @@ def _count_ops(go_src):
     return counts
 
 
-def run_lattigo(mlir_str, x):
+def run_lattigo(mlir_str, *inputs):
     """Same contract as run_fhe: (y, timings, op_counts, peak_rss_bytes)."""
+    if len(inputs) == 1 and isinstance(inputs[0], (tuple, list)):
+        inputs = tuple(inputs[0])
+    elif len(inputs) > 1 and all(np.isscalar(v) for v in inputs):
+        inputs = (np.asarray(inputs),)
+    vectors = tuple(np.asarray(v).ravel() for v in inputs)
+    if not vectors or any(len(v) != len(vectors[0]) for v in vectors):
+        raise ValueError("expected equally sized encrypted input vectors")
     mlir_str = re.sub(r"func\.func @\w+", "func.func @kernel", mlir_str, count=1)
     work = tempfile.mkdtemp(prefix="lattigo_")
     try:
@@ -119,18 +126,26 @@ def run_lattigo(mlir_str, x):
         go_src = _run([translate, "--emit-lattigo"], input=lat)
         with open(os.path.join(work, "kernel.go"), "w") as fh:
             fh.write(go_src)
+        encrypt_inputs = "\n".join(
+            f'\tct{i} := Kernel__encrypt__arg{i}(ev, param, enc, encryptor, in["X{i}"])'
+            for i in range(len(vectors)))
+        kernel_inputs = ", ".join(f"ct{i}" for i in range(len(vectors)))
+        driver = (GO_DRIVER.replace("ENCRYPT_INPUTS", encrypt_inputs)
+                  .replace("KERNEL_INPUTS", kernel_inputs))
         with open(os.path.join(work, "main.go"), "w") as fh:
-            fh.write(GO_DRIVER)
+            fh.write(driver)
         for f in ("go.mod", "go.sum"):
             shutil.copy(os.path.join(TEMPLATE, f), work)
         env = {**os.environ, **GOENV}
         _run(["go", "build", "-o", "kernel_bin", "."], cwd=work, env=env)
         t_compile = time.perf_counter() - t0
 
+        payload = {f"X{i}": [float(v) for v in vector]
+                   for i, vector in enumerate(vectors)}
         out = _run([os.path.join(work, "kernel_bin")], cwd=work, env=env,
-                   input=json.dumps({"X": [float(v) for v in x]}))
+                   input=json.dumps(payload))
         res = json.loads(out)
-        y = np.array(res["y"], dtype=float).ravel()[:len(x)]
+        y = np.array(res["y"], dtype=float).ravel()[:len(vectors[0])]
         tm = dict(fhe_time_s=res["fhe_time_s"], compile_s=t_compile, setup_s=res["setup_s"],
                   encrypt_s=res["encrypt_s"], decrypt_s=res["decrypt_s"])
         return y, tm, _count_ops(go_src), int(res["peak_rss"])

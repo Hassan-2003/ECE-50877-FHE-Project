@@ -18,9 +18,11 @@ import argparse
 import csv
 import ctypes
 import importlib
+import inspect
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -67,6 +69,23 @@ _orig_compile = cpp_compiler.CppCompilerBackend.compile_to_shared_object
 _kept_dirs = []
 
 
+def _python_executable_is_statically_linked():
+    """Detect macOS Python builds that must not load a second libpython copy."""
+    if sys.platform != "darwin" or not shutil.which("otool"):
+        return False
+    result = subprocess.run(
+        ["otool", "-L", os.path.realpath(sys.executable)],
+        capture_output=True, text=True,
+    )
+    if result.returncode:
+        return False
+    linked = result.stdout
+    return "libpython" not in linked and "Python.framework" not in linked
+
+
+_STATIC_MACOS_PYTHON = _python_executable_is_statically_linked()
+
+
 def _instrumenting_compile(self, cpp_source_filepath, *a, **kw):
     p = str(cpp_source_filepath)
     if p.endswith(".cpp") and not p.endswith("_bindings.cpp"):
@@ -76,6 +95,16 @@ def _instrumenting_compile(self, cpp_source_filepath, *a, **kw):
         src = src.replace(marker, marker + "\n" + COUNTER_CODE, 1)
         open(p, "w").write(src)
         _kept_dirs.append(os.path.dirname(p))
+    if p.endswith("_bindings.cpp") and _STATIC_MACOS_PYTHON:
+        # The interpreter exports its own Python C API. Linking libpython here
+        # creates a second interpreter runtime and crashes during module import.
+        kw["link_libs"] = [
+            lib for lib in kw.get("link_libs", [])
+            if not str(lib).startswith("python")
+        ]
+        kw["linker_args"] = list(kw.get("linker_args", [])) + [
+            "-undefined", "dynamic_lookup"
+        ]
     return _orig_compile(self, cpp_source_filepath, *a, **kw)
 
 
@@ -126,8 +155,29 @@ class PeakRSS:
 _COUNTER = 0
 
 
-def run_fhe(mlir_str, x):
+def _accepted_case_params(fn, params):
+    """Pass case parameters only to kernel hooks that declare them."""
+    signature = inspect.signature(fn)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD
+           for p in signature.parameters.values()):
+        return params
+    return {key: value for key, value in params.items()
+            if key in signature.parameters}
+
+
+def run_fhe(mlir_str, *inputs):
     """Compile, then setup/encrypt/eval/decrypt. Returns (y, timings, op_counts, mem)."""
+    # Accept one vector or a sequence of vectors. The scalar-sequence case keeps
+    # compatibility with callers that accidentally unpack a single NumPy vector.
+    if len(inputs) > 1 and all(np.isscalar(v) for v in inputs):
+        inputs = (np.asarray(inputs),)
+    elif len(inputs) == 1 and isinstance(inputs[0], (tuple, list)):
+        inputs = tuple(inputs[0])
+    if not inputs:
+        raise ValueError("run_fhe requires at least one encrypted input vector")
+    vectors = tuple(np.asarray(v).ravel() for v in inputs)
+    if any(len(v) != len(vectors[0]) for v in vectors):
+        raise ValueError("all encrypted input vectors must have the same length")
     # HEIR names the compiled module after the function; reusing a name in one
     # process silently returns the first module. Make each name unique.
     global _COUNTER
@@ -146,17 +196,20 @@ def run_fhe(mlir_str, x):
         t_setup = time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        ct = fn.encrypt_arg_0([float(v) for v in x])
+        cts = [
+            getattr(fn, f"encrypt_arg_{i}")([float(v) for v in vector])
+            for i, vector in enumerate(vectors)
+        ]
         t_enc = time.perf_counter() - t0
 
         reset_counts(so_path)
         t0 = time.perf_counter()
-        out = fn.eval(ct)
+        out = fn.eval(*cts)
         t_eval = time.perf_counter() - t0
         counts = read_counts(so_path)
 
     t0 = time.perf_counter()
-    y = np.array(fn.decrypt_result(out), dtype=float).ravel()[:len(x)]
+    y = np.array(fn.decrypt_result(out), dtype=float).ravel()[:len(vectors[0])]
     t_dec = time.perf_counter() - t0
     return y, dict(fhe_time_s=t_eval, compile_s=t_compile, setup_s=t_setup,
                    encrypt_s=t_enc, decrypt_s=t_dec), counts, mem.delta
@@ -206,15 +259,21 @@ def main():
         rows = []
         for case, params in getattr(mod, "CASES", {"default": {}}).items():
             for n in args.sizes or mod.SIZES:
-                x = mod.make_input(n)
-                truth = np.asarray(mod.plaintext(x, **params), dtype=np.float64)
+                made_inputs = mod.make_input(n, **params)
+                inputs = (tuple(made_inputs) if isinstance(made_inputs, (tuple, list))
+                          else (made_inputs,))
 
-                # Plaintext run: float32 like the FHE kernel's precision, timed and
-                # memory-profiled; its accuracy is measured against the float64 truth.
-                x32 = x.astype(np.float32)
+                # `inputs` is a tuple of plaintext vectors, one per encrypted kernel input.
+                plain_params = _accepted_case_params(mod.plaintext, params)
+                mlir_params = _accepted_case_params(mod.mlir, params)
+                truth = np.asarray(mod.plaintext(*inputs, **plain_params), dtype=np.float64)
+
+                inputs32 = tuple(np.asarray(v, dtype=np.float32) for v in inputs)
                 tracemalloc.start()
                 t0 = time.perf_counter()
-                y_plain = np.asarray(mod.plaintext(x32, **params)).astype(np.float32)
+                y_plain = np.asarray(
+                    mod.plaintext(*inputs32, **plain_params)
+                ).astype(np.float32)
                 t_plain = time.perf_counter() - t0
                 plain_mem = tracemalloc.get_traced_memory()[1]
                 tracemalloc.stop()
@@ -223,11 +282,14 @@ def main():
                     total += 1
                     tag = f"{kname}/{case} n={n} [{backend}]"
                     try:
-                        y, tm, counts, fhe_mem = runners[backend](mod.mlir(n, **params), x)
-                    except BaseException as e:   # heir may SystemExit on compile errors
+                        y, tm, counts, fhe_mem = runners[backend](
+                            mod.mlir(n, **mlir_params), *inputs
+                        )
+                    except BaseException as e:
                         print(f"FAIL {tag}: {e!r}")
                         failures += 1
                         continue
+
                     err = float(np.max(np.abs(y - truth)))
                     # compile/setup are amortized and omitted; enc/dec are percentages
                     t_total = tm["fhe_time_s"] + tm["encrypt_s"] + tm["decrypt_s"]

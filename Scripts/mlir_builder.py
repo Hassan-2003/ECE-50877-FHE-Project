@@ -18,12 +18,15 @@ import numpy as np
 
 
 class Kernel:
-    def __init__(self, n, name="kernel"):
+    def __init__(self, n, name="kernel", secret_inputs=1):
         self.n = n
         self.name = name
         self.lines = []
         self.count = 0
-        self.input = "%x"
+        self.inputs = ["%x"]
+        for i in range(1, secret_inputs):
+            self.inputs.append(f"%x{i}")
+        self.input = self.inputs[0]
 
     def _v(self):
         self.count += 1
@@ -71,7 +74,12 @@ class Kernel:
         return v
 
     def build(self, out):
-        head = (f"func.func @{self.name}(%x: {self._ty()} {{secret.secret}}) "
-                f"-> {self._ty()} {{")
-        return "\n".join([head, *self.lines,
-                          f"  return {out} : {self._ty()}", "}"])
+        args = ", ".join(
+            f"{name}: {self._ty()} {{secret.secret}}" for name in self.inputs
+        )
+        return "\n".join([
+            f"func.func @{self.name}({args}) -> {self._ty()} {{",
+            *self.lines,
+            f"  return {out} : {self._ty()}",
+            "}",
+        ])

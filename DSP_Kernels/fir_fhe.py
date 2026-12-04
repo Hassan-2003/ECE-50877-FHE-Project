@@ -17,18 +17,17 @@ CASES = {
 }
 
 
-def make_input(n):
-    # Seeded so every run and teammate gets the same "random" signal.
-    return np.random.default_rng(0).standard_normal(n)
+def make_input(n, kind):
+    x = np.random.default_rng(0).standard_normal(n)
+    h = np.zeros(n)
+    h[:NUM_TAPS] = coefficients(kind)
+    return x, h
 
-
-def plaintext(x, kind):
-    """Reference: the library implementation from fir_filters.py."""
-    if kind == "lowpass":
-        return fir.fir_lowpass(x, 100, FS, NUM_TAPS)
-    if kind == "highpass":
-        return fir.fir_highpass(x, 200, FS, NUM_TAPS)
-    return fir.fir_bandpass(x, 100, 200, FS, NUM_TAPS)
+def plaintext(x, h):
+    y = np.zeros_like(x)
+    for tap in range(min(NUM_TAPS, len(h))):
+        y[tap:] += h[tap] * x[:len(x) - tap]
+    return y
 
 
 def coefficients(kind):
@@ -40,15 +39,24 @@ def coefficients(kind):
     return firwin(NUM_TAPS, [100, 200], fs=FS, pass_zero="bandpass")
 
 
-def mlir(n, kind):
-    """Encrypted kernel: y = sum_k h[k] * shift(x, k), as rotate + mul_const + add.
-    Rotation is cyclic, so the plaintext constant is zero where samples wrapped."""
-    h = coefficients(kind)
-    k = Kernel(n, "fir")
+def mlir(n):
+    k = Kernel(n, "fir", secret_inputs=2)
+    x, h = k.inputs
     acc = None
-    for tap, hk in enumerate(h):
-        mask = np.zeros(n)
-        mask[tap:] = hk
-        term = k.mul_const(k.rotate(k.input, -tap), mask)
+    selector = np.zeros(n)
+    selector[0] = 1.0
+    for tap in range(NUM_TAPS):
+        # Select encrypted h[tap] and broadcast it to every packed slot.
+        coeff = k.mul_const(k.rotate(h, tap), selector)
+        stride = 1
+        while stride < n:
+            coeff = k.add(coeff, k.rotate(coeff, -stride))
+            stride *= 2
+
+        # The signal rotation is cyclic; clear wrapped samples and causal prehistory.
+        valid = np.ones(n)
+        valid[:tap] = 0.0
+        term = k.mul(k.rotate(x, -tap), coeff)
+        term = k.mul_const(term, valid)
         acc = term if acc is None else k.add(acc, term)
     return k.build(acc)

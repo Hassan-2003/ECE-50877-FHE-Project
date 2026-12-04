@@ -15,8 +15,16 @@ OPENFHE_TAG="${OPENFHE_TAG:-v1.6.1}"
 # Python 3.12: the system one if present, else Purdue Scholar's anaconda/2024.10-py312
 # interpreter. Only used to create the venv; the anaconda module is not loaded, so its
 # CPATH / CMAKE_PREFIX_PATH do not leak conda libraries into the C++ builds.
-if [ -x /usr/bin/python3.12 ]; then DEFPY=/usr/bin/python3.12
-else DEFPY=/apps/external/anaconda/2024.10/bin/python3.12; fi
+# Python 3.12: use the active environment's Python if available.
+if command -v python3.12 >/dev/null 2>&1; then
+    DEFPY="$(command -v python3.12)"
+elif command -v python >/dev/null 2>&1; then
+    DEFPY="$(command -v python)"
+else
+    echo "Python 3.12 not found"
+    exit 1
+fi
+
 PYTHON="${PYTHON:-$DEFPY}"
 JOBS="${JOBS:-8}"
 

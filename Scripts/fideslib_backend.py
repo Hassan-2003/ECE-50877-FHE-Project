@@ -76,22 +76,33 @@ def _run(cmd, **kw):
     return r.stdout
 
 
-def emit_source(mlir_str):
+def emit_source(mlir_str, num_inputs=None):
     """MLIR string -> complete FIDESlib C++ program text (needs no GPU)."""
+    if num_inputs is None:
+        num_inputs = len(re.findall(r"\{secret\.secret\}", mlir_str))
+    if num_inputs < 1:
+        raise ValueError("MLIR must declare at least one secret input")
     mlir_str = re.sub(r"func\.func @\w+", "func.func @kernel", mlir_str, count=1)
     opt, translate = (os.path.join(HEIR_DIR, b) for b in ("heir-opt", "heir-translate"))
     ckks = _run([opt, "--canonicalize", "--mlir-to-ckks"], input=mlir_str)
     ofhe = _run([opt, "--scheme-to-openfhe=entry-function=kernel"], input=ckks)
     cpp = _run([translate, "--emit-openfhe-pke"], input=ofhe)
-    return fideslib_emitter.emit_fideslib(cpp, "kernel")
+    return fideslib_emitter.emit_fideslib(cpp, "kernel", num_inputs=num_inputs)
 
 
-def run_fideslib(mlir_str, x):
+def run_fideslib(mlir_str, *inputs):
     """Same contract as run_fhe: (y, timings, op_counts, mem_bytes)."""
+    if len(inputs) == 1 and isinstance(inputs[0], (tuple, list)):
+        inputs = tuple(inputs[0])
+    elif len(inputs) > 1 and all(np.isscalar(v) for v in inputs):
+        inputs = (np.asarray(inputs),)
+    vectors = tuple(np.asarray(v).ravel() for v in inputs)
+    if not vectors or any(len(v) != len(vectors[0]) for v in vectors):
+        raise ValueError("expected equally sized encrypted input vectors")
     work = tempfile.mkdtemp(prefix="fideslib_")
     try:
         t0 = time.perf_counter()
-        src = emit_source(mlir_str)
+        src = emit_source(mlir_str, num_inputs=len(vectors))
         open(os.path.join(work, "kernel.cpp"), "w").write(src)
         open(os.path.join(work, "CMakeLists.txt"), "w").write(CMAKE)
         cxx = _fideslib_cxx()
@@ -103,10 +114,12 @@ def run_fideslib(mlir_str, x):
 
         inp = os.path.join(work, "in.txt")
         with open(inp, "w") as fh:
-            fh.write(f"{len(x)}\n" + " ".join(repr(float(v)) for v in x) + "\n")
+            fh.write(f"{len(vectors[0])}\n")
+            for vector in vectors:
+                fh.write(" ".join(repr(float(v)) for v in vector) + "\n")
         out = _run([os.path.join(work, "build", "kernel"), inp])
         res = dict(line.split("=", 1) for line in out.strip().splitlines() if "=" in line)
-        y = np.array([float(v) for v in res["y"].split()], dtype=float)[:len(x)]
+        y = np.array([float(v) for v in res["y"].split()], dtype=float)[:len(vectors[0])]
         tm = dict(fhe_time_s=float(res["fhe_time_s"]), compile_s=t_compile,
                   setup_s=float(res["setup_s"]), encrypt_s=float(res["encrypt_s"]),
                   decrypt_s=float(res["decrypt_s"]))

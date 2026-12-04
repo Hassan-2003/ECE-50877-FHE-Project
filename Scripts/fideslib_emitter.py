@@ -93,8 +93,7 @@ int main(int argc, char** argv) {
   std::ifstream in(argv[1]);
   size_t n = 0;
   in >> n;
-  std::vector<float> x(n);
-  for (auto& v : x) in >> v;
+INPUT_DECLARATIONS
 
   size_t gpu0 = gpu_used_bytes();
   auto t0 = clk::now();
@@ -107,12 +106,12 @@ int main(int argc, char** argv) {
   double t_setup = secs(t0);
 
   t0 = clk::now();
-  auto ct = KERNEL__encrypt__arg0(cc, x, keys.publicKey);
+ENCRYPT_INPUTS
   FIDES_SYNC();
   double t_enc = secs(t0);
 
   t0 = clk::now();
-  auto out = KERNEL(cc, ct);
+  auto out = KERNEL(cc, KERNEL_INPUTS);
   FIDES_SYNC();
   double t_eval = secs(t0);
 
@@ -132,7 +131,7 @@ int main(int argc, char** argv) {
 """
 
 
-def emit_fideslib(openfhe_cpp, func="kernel"):
+def emit_fideslib(openfhe_cpp, func="kernel", num_inputs=1):
     """OpenFHE C++ from HEIR (entry function `func`) -> complete FIDESlib program source."""
     src = _rewrite_management(openfhe_cpp).replace(
         "cc->GetCryptoParameters()->GetElementParams()->GetRingDimension()",
@@ -186,4 +185,15 @@ def emit_fideslib(openfhe_cpp, func="kernel"):
                  r"  params.SetCiphertextAutoload(true);\n"
                  r"  params.SetScalingTechnique(FIXEDMANUAL);\n", src, count=1)
 
-    return src + DRIVER.replace("KERNEL", func)
+    declarations = "\n".join(
+        f"  std::vector<float> x{i}(n); for (auto& v : x{i}) in >> v;"
+        for i in range(num_inputs))
+    encryptions = "\n".join(
+        f"  auto ct{i} = {func}__encrypt__arg{i}(cc, x{i}, keys.publicKey);"
+        f"\n  FIDES_SYNC();"
+        for i in range(num_inputs))
+    ciphertexts = ", ".join(f"ct{i}" for i in range(num_inputs))
+    driver = (DRIVER.replace("INPUT_DECLARATIONS", declarations)
+              .replace("ENCRYPT_INPUTS", encryptions)
+              .replace("KERNEL_INPUTS", ciphertexts))
+    return src + driver.replace("KERNEL", func)
