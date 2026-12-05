@@ -4,7 +4,8 @@ import numpy as np
 import cross_correlation as xc
 from mlir_builder import Kernel
 
-REF_LEN = 64
+BARKER_CODE = np.array([1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1], dtype=float)
+REF_LEN = len(BARKER_CODE)
 SIZES = [128, 256, 512]
 TOL = 1e-3
 CASES = {"matched": {}}
@@ -15,8 +16,8 @@ def make_input(n):
     if n < REF_LEN:
         raise ValueError(f"input length {n} must be at least REF_LEN={REF_LEN}")
 
-    reference = np.random.default_rng(1).standard_normal(REF_LEN)
-    received = 0.5 * np.random.default_rng(0).standard_normal(n)
+    reference = BARKER_CODE.copy()
+    received = 0.25 * np.random.default_rng(0).standard_normal(n)
     delay = n // 4
     received[delay:delay + REF_LEN] += reference
 

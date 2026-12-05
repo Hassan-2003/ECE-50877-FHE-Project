@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.join(ROOT, "DSP_Kernels"))
 sys.path.insert(0, os.path.join(ROOT, "Scripts"))
 import matplotlib
 matplotlib.use("Agg")  # kernel files may import pyplot; stay headless
+import matplotlib.pyplot as plt  # noqa: E402
 
 import fideslib_backend  # noqa: E402
 import lattigo_backend  # noqa: E402
@@ -165,6 +166,67 @@ def _accepted_case_params(fn, params):
             if key in signature.parameters}
 
 
+def _save_comparison_plot(kname, case, n, backend, inputs, plain_output,
+                          decrypted_output, sample_rate=1.0):
+    """Save packed inputs and plaintext/decrypted output comparisons."""
+    inputs = tuple(np.asarray(v).ravel() for v in inputs)
+    plain_output = np.asarray(plain_output).ravel()
+    decrypted_output = np.asarray(decrypted_output).ravel()
+    spectral = kname == "fir"
+    nrows = len(inputs) + 1 + int(spectral)
+    fig, axes = plt.subplots(nrows, 1, figsize=(11, 3.0 * nrows), squeeze=False)
+    axes = axes.ravel()
+    sample = np.arange(n)
+
+    for i, vector in enumerate(inputs):
+        label = ("signal" if i == 0 else
+                 "encrypted filter taps" if kname == "fir" else
+                 "encrypted Barker reference taps" if kname == "xcorr" else
+                 f"input {i + 1}")
+        axes[i].plot(np.arange(len(vector)), vector, linewidth=1.0)
+        axes[i].set_title(f"Input {i + 1}: {label}")
+        axes[i].set_xlabel("Sample")
+        axes[i].set_ylabel("Amplitude")
+        axes[i].grid(True, alpha=0.3)
+
+    out_ax = axes[len(inputs)]
+    out_ax.plot(sample, plain_output, label="plaintext", linewidth=1.2)
+    out_ax.plot(sample, decrypted_output, "--", label="decrypted FHE", linewidth=1.0)
+    out_ax.set_title("Output in sample domain")
+    out_ax.set_xlabel("Sample")
+    out_ax.set_ylabel("Amplitude")
+    out_ax.legend()
+    out_ax.grid(True, alpha=0.3)
+
+    if spectral:
+        freq = np.fft.rfftfreq(n, d=1.0 / sample_rate)
+        eps = np.finfo(float).tiny
+        spec_ax = axes[-1]
+        for values, label, style in (
+                (inputs[0], "input", "-"),
+                (plain_output, "plaintext output", "-"),
+                (decrypted_output, "decrypted FHE output", "--")):
+            magnitude = np.abs(np.fft.rfft(values)) / n
+            spec_ax.plot(freq, 20 * np.log10(magnitude + eps),
+                         style, label=label, linewidth=1.0)
+        spec_ax.set_title("Magnitude spectrum")
+        spec_ax.set_xlabel("Frequency (Hz)")
+        spec_ax.set_ylabel("Magnitude (dB)")
+        spec_ax.set_xlim(0, sample_rate / 2)
+        spec_ax.legend()
+        spec_ax.grid(True, alpha=0.3)
+
+    fig.suptitle(f"{kname} / {case}, n={n}, {backend}")
+    fig.tight_layout()
+    plot_dir = os.path.join(ROOT, "Results", "plots")
+    os.makedirs(plot_dir, exist_ok=True)
+    safe_case = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(case))
+    path = os.path.join(plot_dir, f"{kname}_{safe_case}_n{n}_{backend}.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return path
+
+
 def run_fhe(mlir_str, *inputs):
     """Compile, then setup/encrypt/eval/decrypt. Returns (y, timings, op_counts, mem)."""
     # Accept one vector or a sequence of vectors. The scalar-sequence case keeps
@@ -291,6 +353,9 @@ def main():
                         continue
 
                     err = float(np.max(np.abs(y - truth)))
+                    plot_path = _save_comparison_plot(
+                        kname, case, n, backend, inputs, y_plain, y,
+                        sample_rate=getattr(mod, "FS", 1.0))
                     # compile/setup are amortized and omitted; enc/dec are percentages
                     t_total = tm["fhe_time_s"] + tm["encrypt_s"] + tm["decrypt_s"]
                     ok = bool(err <= mod.TOL)
@@ -317,6 +382,7 @@ def main():
                           f"{r['fhe_accuracy_pct']:.4f}%, err {err:.2e} (tol {mod.TOL}), "
                           f"mem +{r['mem_overhead_mb']:.1f} MB")
                     print("     ops: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+                    print(f"     plot: {plot_path}")
         if rows:
             rows.sort(key=lambda r: args.backends.index(r["backend"]))   # group by backend
             names = sorted({k for r in rows for k in r["_counts"]})
