@@ -2,47 +2,59 @@
 
 import numpy as np
 
-IMAGE_SHAPE = (16, 16)
-IMAGE_SIZE = 256
+import surf
+
 CELL_SIZE = 8
+BLOCK_CELLS = 2   # a block is 2x2 cells (16x16 pixels), normalized on its own
 BINS = 9
-FEATURES = 4 * BINS
 STAGES = ("grad_x", "grad_y", "magnitude_sq", "histogram_poly", "descriptor_poly")
 ANGLES = np.arange(BINS) * np.pi / BINS
 VOTE_SCALE = 8 / (3 * BINS)
 NORM_EPS = 0.25
-# Our normalization polynomial covers sum(h*h) in [0,35/648] for any allowed image.
+# Our normalization polynomial covers sum(h*h) in [0,35/648] over one block of any allowed image.
 NORM_SUMSQ_MAX = 35 / 648
 NORM_CENTER = NORM_EPS**2 + NORM_SUMSQ_MAX / 2
+image_side = surf.image_side
 
 
-def make_input(n=IMAGE_SIZE):
-    if n != IMAGE_SIZE:
-        raise ValueError("HOG expects 256 pixels (16x16).")
-    rows, cols = np.indices(IMAGE_SHAPE)
-    blob = np.exp(-((rows - 5)**2 + (cols - 5)**2) / 8)
-    square = (rows >= 9) & (rows < 13) & (cols >= 9) & (cols < 13)
-    noise = np.random.default_rng(0).random(IMAGE_SHAPE)
+def make_input(n=256):
     # Match SURF's synthetic image so the image-kernel experiments share an input.
-    return (0.1 + 0.6 * blob + 0.2 * square + 0.05 * noise).ravel()
+    return surf.make_input(n)
 
 
 def as_image(signal):
-    x = np.asarray(signal)
-    if x.shape != (IMAGE_SIZE,) or np.iscomplexobj(x):
-        raise ValueError("Expected a real image flattened to shape (256,).")
-    if x.dtype not in (np.dtype("float32"), np.dtype("float64")):
-        x = x.astype(np.float64)
-    if not np.isfinite(x).all() or np.any(x < 0) or np.any(x > 1):
-        raise ValueError("Pixel intensities must be finite and in [0, 1].")
-    return x.reshape(IMAGE_SHAPE)
+    return surf.as_image(signal)
 
 
-def _pack(features):
-    result = np.zeros(IMAGE_SIZE, dtype=features.dtype)
-    # Four cells times nine bins fill slots 0:36; the harness expects 256 outputs.
-    result[:FEATURES] = features.ravel()
+def bin_slots(side):
+    # Each cell keeps its nine bins as a 3x3 grid in its top-left pixels (9 rotations to pack).
+    cells = side // CELL_SIZE
+    cy, cx, b = np.indices((cells, cells, BINS))
+    return (CELL_SIZE * cy + b // 3) * side + CELL_SIZE * cx + b % 3
+
+
+def _pack(hist):
+    side = hist.shape[0] * CELL_SIZE
+    result = np.zeros(side * side, dtype=hist.dtype)
+    result[bin_slots(side)] = hist
     return result
+
+
+def unpack(packed):
+    """Packed output of a descriptor stage -> (cell rows, cell columns, bins)."""
+    return np.asarray(packed)[bin_slots(surf.image_side(len(packed)))]
+
+
+def _per_block(hist, fn):
+    """Apply fn to the flat 36 values of every non-overlapping 2x2-cell block."""
+    cells = hist.shape[0]
+    b = cells // BLOCK_CELLS
+    blocks = hist.reshape(b, BLOCK_CELLS, b, BLOCK_CELLS, BINS).transpose(0, 2, 1, 3, 4)
+    out = np.empty_like(blocks)
+    for by in range(b):
+        for bx in range(b):
+            out[by, bx] = fn(blocks[by, bx].ravel()).reshape(BLOCK_CELLS, BLOCK_CELLS, BINS)
+    return out.transpose(0, 2, 1, 3, 4).reshape(hist.shape)
 
 
 def gradients(signal):
@@ -63,7 +75,8 @@ def polynomial_histograms(signal):
     square = projection * projection
     votes = square * square * np.asarray(VOTE_SCALE, dtype=gx.dtype)
     # Dalal-Triggs, Sec. 6.3: collect nine unsigned directions in each 8x8 cell.
-    return votes.reshape(2, CELL_SIZE, 2, CELL_SIZE, BINS).mean(axis=(1, 3))
+    cells = gx.shape[0] // CELL_SIZE
+    return votes.reshape(cells, CELL_SIZE, cells, CELL_SIZE, BINS).mean(axis=(1, 3))
 
 
 def inverse_sqrt_polynomial(sumsq):
@@ -85,35 +98,37 @@ def features(signal, stage="grad_x"):
             return gy.ravel()
         return (gx * gx + gy * gy).ravel()
 
-    hist = polynomial_histograms(signal).ravel()
+    hist = polynomial_histograms(signal)
     if stage == "descriptor_poly":
         # Dalal's block-normalization stage is approximated without secret sqrt/division.
-        hist = hist * inverse_sqrt_polynomial(np.dot(hist, hist))
+        hist = _per_block(hist, lambda h: h * inverse_sqrt_polynomial(np.dot(h, h)))
     return _pack(hist)
 
 
 def classical_histograms(signal, spatial_interpolation=True):
     gx, gy = gradients(signal)
+    side = gx.shape[0]
+    cells = side // CELL_SIZE
     # Dalal-Triggs, Sec. 6.3: exact magnitude and unsigned angle for the comparison.
     magnitude = np.hypot(gx, gy) / 2
     angle = np.mod(np.arctan2(gy, gx), np.pi) * BINS / np.pi
     lower = np.floor(angle).astype(int)
     fraction = angle - lower
-    hist = np.zeros((2, 2, BINS), dtype=gx.dtype)
-    for row in range(16):
-        for col in range(16):
-            cells = [(row // CELL_SIZE, col // CELL_SIZE, 1.0)]
+    hist = np.zeros((cells, cells, BINS), dtype=gx.dtype)
+    for row in range(side):
+        for col in range(side):
+            cell_list = [(row // CELL_SIZE, col // CELL_SIZE, 1.0)]
             if spatial_interpolation:
                 cell_y = (row + 0.5) / CELL_SIZE - 0.5
                 cell_x = (col + 0.5) / CELL_SIZE - 0.5
                 y0, x0 = int(np.floor(cell_y)), int(np.floor(cell_x))
-                cells = []
+                cell_list = []
                 for y in (y0, y0 + 1):
                     for x in (x0, x0 + 1):
-                        if 0 <= y < 2 and 0 <= x < 2:
+                        if 0 <= y < cells and 0 <= x < cells:
                             weight = (1 - abs(cell_y - y)) * (1 - abs(cell_x - x))
-                            cells.append((y, x, weight))
-            for y, x, weight in cells:
+                            cell_list.append((y, x, weight))
+            for y, x, weight in cell_list:
                 # Match the variant's public gradient gain and cell-average units.
                 vote = magnitude[row, col] * weight / CELL_SIZE**2
                 b, f = lower[row, col], fraction[row, col]
@@ -122,18 +137,21 @@ def classical_histograms(signal, spatial_interpolation=True):
     return hist
 
 
-def classical_descriptor(signal):
-    hist = classical_histograms(signal).ravel()
+def _l2_hys(h):
     # Dalal-Triggs, Sec. 6.4: L2-Hys normalizes, clips at 0.2, then normalizes again.
-    hist = hist / np.sqrt(np.dot(hist, hist) + 1e-10)
-    hist = np.minimum(hist, 0.2)
-    return _pack(hist / np.sqrt(np.dot(hist, hist) + 1e-10))
+    h = h / np.sqrt(np.dot(h, h) + 1e-10)
+    h = np.minimum(h, 0.2)
+    return h / np.sqrt(np.dot(h, h) + 1e-10)
+
+
+def classical_descriptor(signal):
+    return _pack(_per_block(classical_histograms(signal), _l2_hys))
 
 
 def exact_surrogate_descriptor(signal):
-    hist = polynomial_histograms(signal).ravel()
     # Keep the same votes and epsilon to isolate only the normalization approximation.
-    return _pack(hist / np.sqrt(np.dot(hist, hist) + NORM_EPS**2))
+    return _pack(_per_block(polynomial_histograms(signal),
+                            lambda h: h / np.sqrt(np.dot(h, h) + NORM_EPS**2)))
 
 
 def approximation_errors(signal):

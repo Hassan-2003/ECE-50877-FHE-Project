@@ -40,6 +40,7 @@ import lattigo_backend  # noqa: E402
 import heir  # noqa: E402
 import heir.pipeline as heir_pipeline  # noqa: E402
 from heir.backends.util import cpp_compiler  # noqa: E402
+from mlir_builder import ckks_flag  # noqa: E402
 
 # ------------------------------------------------------- primitive counting
 COUNTER_CODE = r"""
@@ -76,6 +77,10 @@ def _instrumenting_compile(self, cpp_source_filepath, *a, **kw):
         src = src.replace(marker, marker + "\n" + COUNTER_CODE, 1)
         open(p, "w").write(src)
         _kept_dirs.append(os.path.dirname(p))
+    if sys.platform == "darwin" and p.endswith("_bindings.cpp"):
+        # HEIR links libpython on macOS; a second copy in the process crashes the import.
+        kw["link_libs"] = [l for l in kw["link_libs"] if not l.startswith("python")]
+        kw["compiler_flags"] = cpp_compiler.DEFAULT_COMPILER_FLAGS + ["-undefined", "dynamic_lookup"]
     return _orig_compile(self, cpp_source_filepath, *a, **kw)
 
 
@@ -136,7 +141,8 @@ def run_fhe(mlir_str, x):
 
     n_dirs = len(_kept_dirs)
     t0 = time.perf_counter()
-    fn = heir.compile(mlir_str=mlir_str, scheme="ckks")
+    fn = heir.compile(mlir_str=mlir_str, scheme="ckks",
+                      heir_opt_options=["--canonicalize", ckks_flag(mlir_str)])
     t_compile = time.perf_counter() - t0
     so_path = os.path.join(_kept_dirs[n_dirs], f"kernel_{_COUNTER}.so")
 

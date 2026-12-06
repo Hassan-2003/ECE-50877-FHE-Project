@@ -14,7 +14,15 @@ vector kernels are written with this builder instead of raw MLIR:
 Supported: add, sub, mul (ct*ct), mul_const (ct*plaintext vector), add_const, rotate.
 Not supported: comparisons, division, argmax, data-dependent control flow.
 """
+import re
+
 import numpy as np
+
+
+def ckks_flag(mlir_str):
+    # HEIR splits tensors over 1024-slot ciphertexts by default, which breaks whole-vector rotations.
+    n = int(re.search(r"tensor<(\d+)xf32>", mlir_str).group(1))
+    return "--mlir-to-ckks" if n <= 1024 else f"--mlir-to-ckks=min-slot-count={n}"
 
 
 class Kernel:

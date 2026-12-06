@@ -19,6 +19,7 @@ import time
 import numpy as np
 
 import fideslib_emitter
+from mlir_builder import ckks_flag
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HEIR_DIR = os.path.join(ROOT, "env", "venv", "lib", "python3.12", "site-packages", "heir")
@@ -80,7 +81,7 @@ def emit_source(mlir_str):
     """MLIR string -> complete FIDESlib C++ program text (needs no GPU)."""
     mlir_str = re.sub(r"func\.func @\w+", "func.func @kernel", mlir_str, count=1)
     opt, translate = (os.path.join(HEIR_DIR, b) for b in ("heir-opt", "heir-translate"))
-    ckks = _run([opt, "--canonicalize", "--mlir-to-ckks"], input=mlir_str)
+    ckks = _run([opt, "--canonicalize", ckks_flag(mlir_str)], input=mlir_str)
     ofhe = _run([opt, "--scheme-to-openfhe=entry-function=kernel"], input=ckks)
     cpp = _run([translate, "--emit-openfhe-pke"], input=ofhe)
     return fideslib_emitter.emit_fideslib(cpp, "kernel")
