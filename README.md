@@ -168,25 +168,29 @@ as in `fft.py` / `fft_fhe.py`. All use the same cases, backend selection and
 `Results/<name>_results.csv` format:
 
 ```bash
-sbatch Scripts/run_sweep.sh fft surf hog --sizes 256
+sbatch Scripts/run_sweep.sh fft surf hog
 # Or inside the configured environment:
-python Scripts/run_kernel_test.py fft surf hog --sizes 256 --backends openfhe lattigo fideslib
+python Scripts/run_kernel_test.py fft surf hog --backends openfhe lattigo fideslib
 ```
 
-SURF and HOG accept a row-major 16×16 grayscale image with intensities in [0,1].
-Their seeded blob/square/noise image is identical across backends and algorithms.
+SURF and HOG take a row-major square grayscale image in [0,1]; the sweep uses n = 256,
+1024 and 4096 (16×16, 32×32, 64×64). The seeded image is the same for every backend and
+both algorithms.
 
 | Kernel | Cases and output |
 |---|---|
-| SURF | Determinant and trace maps at sizes 9, 15 and 21; 256 row-major responses |
+| SURF | Determinant and trace maps at sizes 9, 15 and 21; n row-major responses |
 | HOG | Horizontal/vertical gradients, squared magnitude, polynomial histogram and descriptor |
-| HOG descriptor layout | Four 8×8 cells × nine unsigned bins in slots 0:36; the remaining slots are zero |
+| HOG descriptor layout | Bin b of cell (cy, cx) is at pixel (8cy + b//3, 8cx + b%3), other slots are zero; `hog.unpack()` returns (cell rows, cell columns, 9) |
+
+HEIR splits tensors longer than 1024 over several ciphertexts, which breaks whole-image
+rotations, so for n > 1024 `mlir_builder.ckks_flag()` asks for one n-slot ciphertext.
 
 SURF follows [Bay et al., Section 3](https://doi.org/10.1007/11744023_32) for the
 box Hessian and [Shortell and Shokoufandeh, Section 5](https://doi.org/10.1049/iet-ifs.2019.0157)
 for computing responses before decryption and comparing keypoints afterward.
 Zero padding is used at image edges; size 21 therefore uses padding everywhere
-on this small image. Candidate detection omits subpixel interpolation, further
+on the 16×16 image. Candidate detection omits subpixel interpolation, further
 octaves, orientation assignment and SURF descriptors.
 
 HOG follows [Dalal and Triggs, Sections 6.2–6.4](https://doi.org/10.1109/CVPR.2005.177)
@@ -195,23 +199,30 @@ are zero at the image boundary. Our encrypted variant replaces magnitude/angle
 voting with `(8/27)*mean(((gx*cos(theta)+gy*sin(theta))/2)^4)` per cell and bin.
 It uses hard cells, regularized L2 normalization with epsilon=0.25 and a quadratic
 inverse-square-root approximation; it omits spatial interpolation and L2-Hys
-clipping. For [0,1] images, the squared histogram norm is at most 35/648, and the
-normalization polynomial's relative error is below 0.98% on that domain.
+clipping. Normalization is per non-overlapping block of 2×2 cells (36 values), so a
+16×16 image is one block. For [0,1] images, the squared norm of a block is at most
+35/648, and the normalization polynomial's relative error is below 0.98% on that domain.
+Blocks do not overlap, unlike Dalal and Triggs's stride of one cell.
 
 `hog.classical_descriptor()` retains exact voting, spatial interpolation and
 L2-Hys for comparison. Run `python DSP_Kernels/hog.py` to see algorithm and
 normalization errors separately; the histogram/descriptor differences from
-classical HOG are about 0.0111/0.228 on the fixed image. The runner's
-`fhe_max_err` instead measures numerical error against the matching polynomial
-reference. A CKKS PASS does not imply equivalence to full classical HOG.
+classical HOG are about 0.0111/0.228 at 16×16 (0.0120/0.272 at 32×32, 0.0191/0.352 at
+64×64). The runner's `fhe_max_err` instead measures numerical error against the matching
+polynomial reference. A CKKS PASS does not imply equivalence to full classical HOG.
+Gamma correction, Gaussian block weighting and classification are omitted.
 Gamma correction, Gaussian block weighting and classification are omitted.
 
-The runner and backend adapters are unchanged. The FIDESlib emitter additionally
-maps adjacent multiply/relinearize pairs and level drops for SURF/HOG.
-The SURF/HOG result files currently contain local Lattigo CPU measurements only.
-Memory is not measured on macOS because the existing driver reads Linux `/proc`.
-OpenFHE/FIDESlib execution
-and comparable memory measurements require the configured Linux GPU node.
+The FIDESlib emitter also maps adjacent multiply/relinearize pairs and level drops. The
+Lattigo driver falls back to `getrusage` for peak memory where there is no `/proc` (macOS),
+so those numbers are not comparable with Linux ones.
+
+`Results/surf_results.csv` and `Results/hog_results.csv` hold OpenFHE and Lattigo runs from
+a MacBook (36 and 30 rows, all PASS). That OpenFHE build has no OpenMP, so it is
+single-threaded, and the numbers are not comparable with the GPU node's. FIDESlib still
+needs `sbatch Scripts/run_sweep.sh surf hog` on the GPU node, which replaces both files; if
+the 1 h limit is too short, pass `-t` or run one kernel per job. The FIDESlib C++ for every
+case and size has been generated (`--emit-fideslib`) but not compiled or run on a GPU.
 
 ## 4. Results
 
@@ -255,6 +266,45 @@ sizes:
 | xcorr | openfhe | 0.36–0.37 | 1016–2123× | ~133 | 1.9e-6 |
 | xcorr | lattigo | 0.14 | 382–797× | ~93 | 3.7e-6 |
 | xcorr | fideslib | 0.042–0.047 | 129–262× | ~1330 | 1.9e-6 |
+
+### SURF and HOG
+
+Run on a MacBook (Apple M5 Pro, 24 GB) with the OpenFHE build from `env/openfhe`
+(no OpenMP, so one thread) and Lattigo; there are no FIDESlib rows yet, and none of these
+times are comparable with the A30 table above. `fhe_time_s` is the range over n = 256, 1024
+and 4096, since it does not depend on n (see below). All 66 rows pass.
+
+| case | ops (openfhe / lattigo) | openfhe fhe_time_s | lattigo fhe_time_s |
+|---|---|---|---|
+| surf trace_9 | 124 / 121 | 0.084–0.085 | 0.064–0.067 |
+| surf det_9 | 176 / 172 | 0.156–0.159 | 0.110–0.114 |
+| surf trace_15 | 216 / 213 | 0.149–0.151 | 0.115–0.120 |
+| surf det_15 | 296 / 292 | 0.261–0.272 | 0.183–0.194 |
+| surf trace_21 | 298–308 / 295–305 | 0.208–0.215 | 0.153–0.175 |
+| surf det_21 | 406–416 / 402–412 | 0.366–0.376 | 0.264–0.274 |
+| hog grad_x | 7 / 6 | 0.007 | 0.002–0.003 |
+| hog grad_y | 7 / 6 | 0.006–0.008 | 0.002–0.003 |
+| hog magnitude_sq | 19 / 18 | 0.017–0.020 | 0.016 |
+| hog histogram_poly | 267 / 258 | 0.633–0.662 | 0.218–0.228 |
+| hog descriptor_poly | 327 / 319 | 1.812–1.840 | 1.414–1.446 |
+
+- **Errors** against the matching reference are at most 1.1e-8 (SURF, OpenFHE), 2.6e-6
+  (SURF, Lattigo) and 5.4e-8 (HOG, both), against `TOL` of 1e-4 and 1e-3.
+- **Time does not depend on n**: SURF det_21 on OpenFHE takes 0.366, 0.376 and 0.369 s at
+  256, 1024 and 4096, because the image is always one ciphertext and the cost follows the
+  operation count. Slowdown therefore falls as n grows (SURF 56–1395×, HOG 24–12073× over
+  all rows), since only the plaintext time grows.
+- **SURF cost follows the filter size**, and det costs 1.6–1.9 times trace because of the
+  Dxy path and the two ciphertext products.
+- **HOG descriptor_poly** has about 23% more operations than histogram_poly but takes 2.7–2.9
+  times as long on OpenFHE and 6.3–6.6 times on Lattigo. At n = 256, HEIR's Lattigo parameters
+  for it are ring dimension 2^15 with 11 primes, against 2^14 with 6 for the histogram, so
+  every operation is more expensive (I did not inspect OpenFHE's parameters). On Lattigo its
+  peak memory is about 1 GB against about 0.2 GB for the histogram.
+- Memory is measured as described above (OpenFHE: growth of the Python process; Lattigo:
+  peak RSS of the Go process, via `getrusage` on macOS). The OpenFHE figure depends on heap
+  reuse from earlier kernels in the same run and is not reliable here (SURF trace_9 reads 0,
+  48 and 51 MB at the three sizes), so use the Lattigo memory column for these kernels.
 
 ## Troubleshooting
 

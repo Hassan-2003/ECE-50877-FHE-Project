@@ -20,6 +20,8 @@ import time
 
 import numpy as np
 
+from mlir_builder import ckks_flag
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENVDIR = os.path.join(ROOT, "env")
 GOENV = {"GOPATH": os.path.join(ENVDIR, "gopath"), "GOCACHE": os.path.join(ENVDIR, "gocache"),
@@ -35,11 +37,20 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
 func peakRSS() int64 {
-	b, _ := os.ReadFile("/proc/self/status")
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		// No /proc (macOS): ru_maxrss is already in bytes there.
+		var ru syscall.Rusage
+		if syscall.Getrusage(syscall.RUSAGE_SELF, &ru) != nil {
+			return 0
+		}
+		return int64(ru.Maxrss)
+	}
 	for _, l := range strings.Split(string(b), "\n") {
 		if strings.HasPrefix(l, "VmHWM:") {
 			f := strings.Fields(l)
@@ -114,7 +125,7 @@ def run_lattigo(mlir_str, x):
         with open(os.path.join(work, "k.mlir"), "w") as fh:
             fh.write(mlir_str)
         opt, translate = (os.path.join(HEIR_DIR, b) for b in ("heir-opt", "heir-translate"))
-        ckks = _run([opt, "--canonicalize", "--mlir-to-ckks", os.path.join(work, "k.mlir")])
+        ckks = _run([opt, "--canonicalize", ckks_flag(mlir_str), os.path.join(work, "k.mlir")])
         lat = _run([opt, "--scheme-to-lattigo"], input=ckks)
         go_src = _run([translate, "--emit-lattigo"], input=lat)
         with open(os.path.join(work, "kernel.go"), "w") as fh:
